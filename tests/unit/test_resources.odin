@@ -12,8 +12,24 @@ import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 DEFAULT_CATEGORY :: src.Rs_Category_Id(0)
+
+Callback_Data :: struct {
+	count:  ^int,
+	handle: src.Rs_Handle(string),
+	t:      ^testing.T,
+}
+
+destroy_callback_data :: proc(data: ^Callback_Data) {
+	free(data.count)
+	free(data)
+}
+
+wait_completetion :: proc(future: ^src.Resource_Future) {
+	for future.status == .SCHEDULED || future.status == .IN_PROGRESS do continue
+}
 
 create_test_rs_store :: proc() -> ^src.Resource_Store {
 	rs := new(src.Resource_Store)
@@ -39,6 +55,69 @@ ref_count :: proc(rs: ^src.Resource_Store, id: src.Rs_Id) -> u32 {
 	return hm.get(&rs.handle_map, rs.id_to_loaded[id]).ref_count
 }
 
+/*
+asserts the expected state of the resource store given list of resources that were loaded. This list must be comprehensive/not leave any items out.
+*/
+validate_loaded_state :: proc(rs: ^src.Resource_Store, t: ^testing.T, loaded: []src.Rs_Id) {
+	total_loaded_bytes: u64 = 0
+	referenced_category_bytes := make(map[src.Rs_Category_Id]u64)
+	cache_category_bytes := make(map[src.Rs_Category_Id]u64)
+	defer {
+		delete(referenced_category_bytes)
+		delete(cache_category_bytes)
+	}
+	for id in loaded {
+		//assert that the resource is loaded.
+		status := src.resource_load_status(rs, id)
+		testing.expectf(t, status == .LOADED, "Expected resource status to be %v, got %v", src.Load_Status.LOADED, status)
+
+		handle, has := rs.id_to_loaded[id]
+		testing.expectf(t, has, "Supplied resource id %v was is not loaded.", id)
+
+		slot, hm_contained := hm.get(&rs.handle_map, handle)
+		testing.expectf(t, hm_contained, "Handle Map did not contain handle to resource with id: %v", id)
+
+		testing.expectf(t, slot.data_size_bytes > 0, "Expected data size > 0, got %v", slot.data_size_bytes)
+		total_loaded_bytes += slot.data_size_bytes
+
+		artifact, has_artifact := rs.id_to_artifact[id]
+		testing.expectf(t, has_artifact, "Missing artifact for resource with id: %v", id)
+
+		category, has_category := rs.categories[artifact.category_id]
+		testing.expectf(t, has_category, "Missing category with id: %v", artifact.category_id)
+
+		if slot.ref_count > 0 {
+			referenced_category_bytes[artifact.category_id] += slot.data_size_bytes
+		} else if slot.ref_count == 0 { 	//item is in cache
+			cache_category_bytes[artifact.category_id] += slot.data_size_bytes
+		}
+	}
+
+	referenced_sum: u64 = 0
+	for category, size in referenced_category_bytes {
+		store_category, has := rs.categories[category]
+		testing.expect(t, has)
+
+		testing.expectf(t, store_category.current_size_bytes == size, "Expected %v bytes, got %v", size, store_category.current_size_bytes)
+		testing.expect(t, store_category.budget_bytes >= size)
+		referenced_sum += size
+	}
+
+	cached_sum: u64 = 0
+	for category, size in cache_category_bytes {
+		store_category, has := rs.categories[category]
+		testing.expect(t, has)
+
+		testing.expectf(t, store_category.cache_current_size_bytes == size, "Expected %v bytes, got %v", size, store_category.cache_current_size_bytes)
+		testing.expect(t, store_category.cache_max_size_bytes >= size)
+		cached_sum += size
+	}
+
+	total := cached_sum + referenced_sum
+	testing.expectf(t, total_loaded_bytes == cached_sum + referenced_sum, "Expected %v bytes, got %v", total_loaded_bytes, total)
+
+}
+
 cleanup_rs_store :: proc(data: rawptr) {
 	rs := cast(^src.Resource_Store)data
 	src.resource_store_destroy(rs)
@@ -58,7 +137,12 @@ test_acquire_handle_non_loaded :: proc(t: ^testing.T) {
 
 	string_data := strings.split_lines(string(file_bytes))
 	defer delete(string_data)
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i := 0
 	for id in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
 		//acqurie handle
 		handle, error := src.resource_load(rs, id, string)
 		testing.expect(t, error == .None)
@@ -86,6 +170,7 @@ test_acquire_handle_non_loaded :: proc(t: ^testing.T) {
 		status := src.resource_load_status(rs, id)
 		testing.expect(t, status == .LOADED)
 	}
+	validate_loaded_state(rs, t, loaded_ids)
 
 }
 
@@ -110,7 +195,6 @@ test_invalid_free :: proc(t: ^testing.T) {
 		err = src.handle_release(rs, &handle)
 		testing.expect(t, err == .Handle_Error)
 	}
-
 }
 
 @(test)
@@ -138,6 +222,14 @@ test_acquire_loaded_resource :: proc(t: ^testing.T) {
 
 		testing.expect(t, ref_count(rs, id) == 0)
 	}
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i := 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
 }
 
 @(test)
@@ -160,6 +252,14 @@ test_duplicate_handle :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, ref_count(rs, id) == u32(6))
 	}
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i := 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
 
 }
 
@@ -221,6 +321,14 @@ test_cache_resize :: proc(t: ^testing.T) {
 	for slot, _ in hm.iterate(&iterator) {
 		testing.expect(t, slot.ref_count == 0)
 	}
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i := 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
 
 	//test that cache_resize to larger size is non-destructive and that values are set
 	old_size := rs.categories[src.TEXT_CATEGORY].cache_current_size_bytes
@@ -238,80 +346,6 @@ test_cache_resize :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_async_loading :: proc(t: ^testing.T) {
-	context.random_generator = crypto.random_generator()
-	rs := init_rs_store_with_data()
-	cb_data := new(int)
-	cb_data^ = 0
-	defer {
-		cleanup_rs_store(rs)
-		free(cb_data)
-	}
-
-	Data :: struct {
-		count: ^int,
-		t:     ^testing.T,
-	}
-
-	initial_cb :: proc(data: ^src.Resource_Callback(string)) {
-		v := cast(^Data)data.user_data
-		context.logger = log.create_console_logger()
-		defer log.destroy_console_logger(context.logger)
-		testing.expectf(v.t, data.handle.handle != hm.Handle64{}, "Expected handle to not equal %v", hm.Handle64{})
-		sync.atomic_add(v.count, 1)
-	}
-
-	/*
-    for testing purposes we just run it immediately. In real usage you would probably
-    defer it to run somewhere else later on in the program.
-    */
-	runner :: proc(_: src.Dispatcher, cb: thread.Task) {
-		cb.procedure(cb)
-	}
-
-	callback_data := new(Data)
-	defer free(callback_data)
-	callback_data^ = {cb_data, t}
-	for id, _ in rs.id_to_artifact {
-		callback := src.Resource_Callback(string) {
-			user_data = callback_data,
-			cb        = initial_cb,
-		}
-		src.resource_load_async(rs, id, &callback, {{}, runner})
-	}
-
-	//loop till all are loaded
-	for {
-		b := false
-		for id, _ in rs.id_to_artifact {
-			status := src.resource_load_status(rs, id)
-			if status == .LOADED {
-				b = true
-			} else {
-				b = false
-				break
-			}
-		}
-		if b do break
-	}
-
-	log.info("async count: ", cb_data^)
-	testing.expectf(t, cb_data^ == len(rs.id_to_artifact), "Expected callback count to be %v, recieved %v", len(rs.id_to_artifact), cb_data^)
-
-	for id, _ in rs.id_to_artifact {
-		callback := src.Resource_Callback(string) {
-			user_data = callback_data,
-			cb        = initial_cb,
-		}
-		src.resource_load_async(rs, id, &callback, {{}, runner})
-		testing.expect(t, ref_count(rs, id) == 2)
-	}
-	category, has := rs.categories[DEFAULT_CATEGORY]
-	testing.expect(t, has)
-	testing.expectf(t, category.current_size_bytes == u64(len(rs.id_to_loaded)), "Expected %v bytes, got %v", len(rs.id_to_loaded), category.current_size_bytes)
-}
-
-@(test)
 test_resource_register :: proc(t: ^testing.T) {
 	context.random_generator = crypto.random_generator()
 	rs := init_rs_store_with_txt_serializer()
@@ -321,9 +355,14 @@ test_resource_register :: proc(t: ^testing.T) {
 	}
 
 	data := new(string, rs.sys_allocator)
-	resource := src.Resource{string, data, 1, proc(data: rawptr, rs: ^src.Resource_Store) {
+	resource := src.Resource {
+		string,
+		data,
+		1,
+		proc(data: rawptr, rs: ^src.Resource_Store) {
 			free(data)
-		}}
+		},
+	}
 	registered_handle, err := src.resource_register(rs, resource, string)
 	testing.expect(t, err == .None)
 
@@ -369,11 +408,11 @@ test_cache_clean :: proc(t: ^testing.T) {
 
 	handles := make([]src.Rs_Handle(string), len(rs.id_to_artifact))
 	defer delete(handles)
-	i := 0
+	idx := 0
 	for id, _ in rs.id_to_artifact {
 		handle, _ := src.resource_load(rs, id, string)
-		handles[i] = handle
-		i += 1
+		handles[idx] = handle
+		idx += 1
 	}
 
 
@@ -382,6 +421,14 @@ test_cache_clean :: proc(t: ^testing.T) {
 	}
 	loaded := len(rs.id_to_loaded)
 	testing.expect(t, loaded == len(rs.id_to_artifact))
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	idx = 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[idx] = id
+		idx += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
 	src.cache_clean(rs, DEFAULT_CATEGORY)
 	testing.expect(t, len(rs.id_to_loaded) == 0)
 	testing.expect(t, rs.categories[DEFAULT_CATEGORY].cache_current_size_bytes == 0)
@@ -434,6 +481,14 @@ test_category_byte_counts_accurate :: proc(t: ^testing.T) {
 		testing.expect(t, rs.categories[DEFAULT_CATEGORY].cache_current_size_bytes == i)
 		i += 1
 	}
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i = 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
 
 }
 
@@ -486,7 +541,7 @@ test_load_with_non_present_category_errors :: proc(t: ^testing.T) {
 	src.resource_store_register_marshaller(&rs, src.txt_default_marshaller())
 
 	err := src.resource_store_import_file(&rs, "testData.txt")
-	testing.expect(t, err == .Missing_Category)
+	testing.expect(t, err == .Missing_Rs_Category)
 
 	//no artifacts should have been loaded.
 	testing.expect(t, len(rs.id_to_artifact) == 0)
@@ -505,4 +560,165 @@ test_loading_of_loaded_dependencies :: proc(t: ^testing.T) {
 @(test)
 test_loading_of_cyclic_dependencies :: proc(t: ^testing.T) {
 
+}
+
+//----Async Op tests---
+
+@(test)
+test_async_loading_non_loaded :: proc(t: ^testing.T) {
+	context.random_generator = crypto.random_generator()
+	rs := init_rs_store_with_data()
+	cb_data := new(int)
+	cb_data^ = 0
+	defer {
+		cleanup_rs_store(rs)
+		free(cb_data)
+	}
+
+	validation_callback :: proc(data: ^src.Resource_Callback(string)) {
+		callback_data := cast(^Callback_Data)data.user_data
+		testing.expectf(callback_data.t, data.handle != src.Rs_Handle(string){}, "Expected %v, got %v", callback_data.handle, data.handle)
+		sync.atomic_add(callback_data.count, 1)
+	}
+
+	/*
+    for testing purposes we just run it immediately. In real usage you would probably
+    defer it to run somewhere else later on in the program.
+    */
+	runner :: proc(_: src.Dispatcher, cb: thread.Task) {
+		cb->procedure()
+	}
+
+	callback_data := new(Callback_Data)
+	defer free(callback_data)
+	callback_data^ = {cb_data, {}, t}
+	for id, _ in rs.id_to_artifact {
+		callback := src.Resource_Callback(string) {
+			user_data = callback_data,
+			cb        = validation_callback,
+		}
+		future := new(src.Resource_Future)
+		defer free(future)
+		src.resource_load_async(rs, id, &callback, {{}, runner}, future)
+		wait_completetion(future)
+	}
+
+	testing.expectf(t, cb_data^ == len(rs.id_to_artifact), "Expected callback count to be %v, recieved %v", len(rs.id_to_artifact), cb_data^)
+
+	for id, _ in rs.id_to_artifact {
+		callback := src.Resource_Callback(string) {
+			user_data = callback_data,
+			cb        = validation_callback,
+		}
+
+		future := new(src.Resource_Future)
+		defer free(future)
+		src.resource_load_async(rs, id, &callback, {{}, runner}, future)
+		wait_completetion(future)
+		testing.expect(t, future.status == .LOADED)
+		testing.expect(t, ref_count(rs, id) == 2)
+	}
+
+	category, has := rs.categories[DEFAULT_CATEGORY]
+	testing.expect(t, has)
+	testing.expectf(t, category.current_size_bytes == u64(len(rs.id_to_loaded)), "Expected %v bytes, got %v", len(rs.id_to_loaded), category.current_size_bytes)
+	loaded_ids := make([]src.Rs_Id, len(rs.id_to_artifact))
+	defer delete(loaded_ids)
+	i := 0
+	for id, _ in rs.id_to_artifact {
+		loaded_ids[i] = id
+		i += 1
+	}
+	validate_loaded_state(rs, t, loaded_ids)
+}
+
+@(test)
+test_resource_load_async_of_already_loaded_resource :: proc(t: ^testing.T) {
+	context.random_generator = crypto.random_generator()
+	rs := init_rs_store_with_data()
+	loaded := make([dynamic]src.Rs_Id)
+	defer {
+		cleanup_rs_store(rs)
+		delete(loaded)
+	}
+
+	//load first resource then break
+	target := src.Rs_Id{}
+	handle: src.Rs_Handle(string)
+	for id, _ in rs.id_to_artifact {
+		handle, _ = src.resource_load(rs, id, string)
+		target = id
+		break
+	}
+	append(&loaded, target)
+
+
+	data := new(Callback_Data)
+	data^ = {new(int), handle, t}
+	defer destroy_callback_data(data)
+	callback: src.Resource_Callback(string) = {
+		data,
+		0,
+		{},
+		context.allocator,
+		proc(callback: ^src.Resource_Callback(string)) {
+			data := cast(^Callback_Data)callback.user_data
+			testing.expect(data.t, callback.handle == data.handle)
+			data.count^ += 1
+		},
+	}
+	future := src.Resource_Future{}
+
+	src.resource_load_async(rs, target, &callback, {
+			{},
+			proc(_: src.Dispatcher, task: thread.Task) {
+				task->procedure()
+			},
+		}, &future)
+
+	wait_completetion(&future)
+
+	testing.expect(t, data.count^ == 1)
+	testing.expect(t, ref_count(rs, target) == 2)
+
+	validate_loaded_state(rs, t, loaded[:])
+}
+
+@(test)
+test_resource_load_async_fails_on_missing_artifact :: proc(t: ^testing.T) {
+	context.random_generator = crypto.random_generator()
+	rs := init_rs_store_with_data()
+	loaded := make([dynamic]src.Rs_Id)
+	defer {
+		cleanup_rs_store(rs)
+		delete(loaded)
+	}
+
+	future := src.Resource_Future{}
+	cb: src.Resource_Callback(string) = {}
+	src.resource_load_async(rs, {}, &cb, {}, &future)
+	wait_completetion(&future)
+	testing.expect(t, future.status == .ERROR && future.error == .Missing_Artifact)
+}
+
+@(test)
+test_resource_load_async_fails_on_missing_marshaller :: proc(t: ^testing.T) {
+	context.random_generator = crypto.random_generator()
+	rs := init_rs_store_with_data()
+	loaded := make([dynamic]src.Rs_Id)
+	defer {
+		cleanup_rs_store(rs)
+		delete(loaded)
+	}
+
+	delete_key(&rs.marshallers, ".txt")
+
+	for id, _ in rs.id_to_artifact {
+		future := src.Resource_Future{}
+		cb: src.Resource_Callback(string) = {}
+		src.resource_load_async(rs, id, &cb, {}, &future)
+		wait_completetion(&future)
+		testing.expect(t, future.status == .ERROR && future.error == .Missing_Marshaller)
+		break
+	}
 }
