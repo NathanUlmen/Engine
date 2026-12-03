@@ -547,17 +547,14 @@ test_load_with_non_present_category_errors :: proc(t: ^testing.T) {
 	testing.expect(t, len(rs.id_to_artifact) == 0)
 }
 
-@(test)
 test_loading_of_unloaded_dependencies :: proc(t: ^testing.T) {
 
 }
 
-@(test)
 test_loading_of_loaded_dependencies :: proc(t: ^testing.T) {
 
 }
 
-@(test)
 test_loading_of_cyclic_dependencies :: proc(t: ^testing.T) {
 
 }
@@ -585,7 +582,7 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
     for testing purposes we just run it immediately. In real usage you would probably
     defer it to run somewhere else later on in the program.
     */
-	runner :: proc(_: src.Dispatcher, cb: thread.Task) {
+	runner :: proc(_: ^src.Dispatcher, cb: thread.Task) {
 		cb->procedure()
 	}
 
@@ -599,7 +596,7 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 		}
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, {{}, runner}}, future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, &{{}, {}, runner, nil}}, future)
 		await_completetion(future)
 	}
 
@@ -613,7 +610,7 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, {{}, runner}}, future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, &{{}, {}, runner, nil}}, future)
 		await_completetion(future)
 		testing.expect(t, future.status == .LOADED)
 		testing.expect(t, ref_count(rs, id) == 2)
@@ -672,11 +669,13 @@ test_resource_load_async_of_already_loaded_resource :: proc(t: ^testing.T) {
 	request: src.Rs_Request(string) = {
 		target,
 		&callback,
-		{
+		&{
 			{},
-			proc(_: src.Dispatcher, task: thread.Task) {
+			{},
+			proc(_: ^src.Dispatcher, task: thread.Task) {
 				task->procedure()
 			},
+			nil,
 		},
 	}
 	src.resource_load_async(rs, request, &future)
@@ -743,7 +742,6 @@ test_resource_load_async_fails_on_bad_type :: proc(t: ^testing.T) {
 		delete(loaded)
 	}
 
-
 	for id, _ in rs.id_to_artifact {
 		future := src.Resource_Future{}
 		callback := src.Resource_Callback(int){}
@@ -756,4 +754,5 @@ test_resource_load_async_fails_on_bad_type :: proc(t: ^testing.T) {
 		testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
 		break
 	}
+	validate_loaded_state(rs, t, loaded[:])
 }

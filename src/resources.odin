@@ -130,7 +130,7 @@ Resource_Future :: struct {
 Rs_Request :: struct($T: typeid) {
 	target_id:        Rs_Id,
 	using callback:   ^Resource_Callback(T),
-	using dispatcher: Dispatcher,
+	using dispatcher: ^Dispatcher,
 }
 
 Resource_Callback :: struct($T: typeid) {
@@ -249,8 +249,6 @@ resource_store_destroy :: proc(rs: ^Resource_Store) {
 	}
 	delete(rs.marshallers)
 	delete(rs.id_to_artifact)
-	//dont like this, shouldnt call this.
-	// free_all(rs.sys_allocator)
 }
 
 artifact_destroy :: proc(rs: ^Resource_Store, artifact: ^Resource_Artifact) {
@@ -683,6 +681,8 @@ resources_batch_load_async :: proc(rs: ^Resource_Store, requests: []Rs_Request(a
 		idx += 1
 	}
 
+	panic("TODO: implement resources_batch_load_async")
+
 }
 
 //Should we make this take a handle to prevent bugs where we forget to set the callbacks handle
@@ -697,7 +697,7 @@ post_callback :: proc(request: Rs_Request($T)) {
 	}
 
 	task: thread.Task = to_task(request.callback)
-	request.dispatcher->post(task)
+	request.dispatcher.post(request.dispatcher, task)
 }
 
 

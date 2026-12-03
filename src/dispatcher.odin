@@ -1,13 +1,38 @@
 package main
 
 import "core:container/queue"
+import "core:sync"
 import "core:thread"
 
 Dispatcher :: struct {
-	callbacks: queue.Queue(thread.Task),
-	post:      proc(self: Dispatcher, task: thread.Task),
+	lock:    sync.Mutex,
+	queue:   queue.Queue(thread.Task),
+	post:    proc(self: ^Dispatcher, task: thread.Task),
+	process: proc(self: ^Dispatcher),
 }
 
-post :: proc(dis: ^Dispatcher, callback: thread.Task) {
+default_dispatcher :: proc() -> ^Dispatcher {
+	dis := new(Dispatcher)
+	queue.init(&dis.queue)
+	dis^ = {
+		lock    = {},
+		post    = post_task,
+		process = process_tasks,
+	}
+	return dis
+}
 
+post_task :: proc(dis: ^Dispatcher, callback: thread.Task) {
+	sync.lock(&dis.lock)
+	queue.push_back(&dis.queue, callback)
+	sync.unlock(&dis.lock)
+}
+
+process_tasks :: proc(dis: ^Dispatcher) {
+	sync.lock(&dis.lock)
+	for queue.len(dis.queue) > 0 {
+		task := queue.pop_front(&dis.queue)
+		task.procedure(task)
+	}
+	sync.unlock(&dis.lock)
 }
