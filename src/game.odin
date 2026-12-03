@@ -1,5 +1,7 @@
 package main
 
+import "app"
+
 import "core:log"
 import "core:math"
 import "core:mem"
@@ -27,11 +29,11 @@ create_game :: proc(ctx: ^Game_Context) -> bool {
 	return true
 }
 
-update :: proc(app: ^Application, deltaT: f32, ctx: ^Game_Context) -> (ok: bool) {
+update :: proc(application: ^app.Application, deltaT: f32, ctx: ^Game_Context) -> (ok: bool) {
 	ctx.accumulator += SPEED * deltaT
 	ctx.fps_logger += deltaT
 	if ctx.fps_logger > 1 {
-		log.info(app.graphics.fps)
+		log.info(application.graphics.fps)
 		ctx.fps_logger = 0
 	}
 
@@ -43,15 +45,15 @@ update :: proc(app: ^Application, deltaT: f32, ctx: ^Game_Context) -> (ok: bool)
 	// assert(err == nil)
 	// gl.BindBuffer(gl.ARRAY_BUFFER, buffer^)
 
-	if is_pressed(app, .Q) {
+	if app.is_pressed(application, .Q) {
 		ctx.color.r = math.lerp(f32(0), f32(1.0), (math.sin(ctx.accumulator) * .5) + .5)
 	}
 
-	if is_pressed(app, .W) {
+	if app.is_pressed(application, .W) {
 		ctx.color.g = math.lerp(f32(0), f32(1.0), (math.sin(ctx.accumulator) * .5) + .5)
 	}
 
-	if is_pressed(app, .E) {
+	if app.is_pressed(application, .E) {
 		ctx.color.b = math.lerp(f32(0), f32(1.0), (math.sin(ctx.accumulator) * .5) + .5)
 	}
 

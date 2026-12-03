@@ -1,5 +1,6 @@
 package tests
 import "../../src"
+import "../../src/dispatcher"
 import "base:runtime"
 import "core:c/libc/tests"
 import hm "core:container/handle_map"
@@ -582,7 +583,7 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
     for testing purposes we just run it immediately. In real usage you would probably
     defer it to run somewhere else later on in the program.
     */
-	runner :: proc(_: ^src.Dispatcher, cb: thread.Task) {
+	runner :: proc(_: ^dispatcher.Dispatcher, cb: thread.Task) {
 		cb->procedure()
 	}
 
@@ -672,7 +673,7 @@ test_resource_load_async_of_already_loaded_resource :: proc(t: ^testing.T) {
 		&{
 			{},
 			{},
-			proc(_: ^src.Dispatcher, task: thread.Task) {
+			proc(_: ^dispatcher.Dispatcher, task: thread.Task) {
 				task->procedure()
 			},
 			nil,

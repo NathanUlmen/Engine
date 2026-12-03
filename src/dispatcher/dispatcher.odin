@@ -1,4 +1,4 @@
-package main
+package dispatcher
 
 import "core:container/queue"
 import "core:sync"
@@ -13,12 +13,12 @@ Dispatcher :: struct {
 
 default_dispatcher :: proc() -> ^Dispatcher {
 	dis := new(Dispatcher)
-	queue.init(&dis.queue)
 	dis^ = {
 		lock    = {},
 		post    = post_task,
 		process = process_tasks,
 	}
+	queue.init(&dis.queue)
 	return dis
 }
 

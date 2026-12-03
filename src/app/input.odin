@@ -1,118 +1,6 @@
-package main
+package app
 
-import "core:log"
-import "core:os"
-import "core:time"
-import gl "vendor:OpenGL"
 import sdl "vendor:sdl3"
-
-/*
-*/
-Application :: struct {
-	#subtype input: Input_State,
-	graphics: Graphics,
-}
-
-Graphics :: struct {
-	fps:        f32,
-	deltaT:     f32, //in seconds
-	window:     ^sdl.Window,
-	gl_context: sdl.GLContext,
-}
-
-Game :: struct($T: typeid) {
-	game_context: T,
-	game_create:  proc(game_context: T) -> bool,
-	game_destroy: proc(game_context: T),
-	update:       proc(app: ^Application, deltaT: f32, game_context: ^T) -> (ok: bool),
-	game_exit:    proc(game_context: T),
-}
-
-application_init :: proc(app: ^Application) {
-	if !sdl.Init({.VIDEO}) {
-		log.error("Failed to init video using sdl. ", sdl.GetError())
-	}
-
-	flags := sdl.WindowFlags{.OPENGL}
-	app.graphics.window = sdl.CreateWindow("PLACE HOLDER", 960, 960, flags)
-	if app.graphics.window == nil {
-		log.error("Failed to create Window", sdl.GetError())
-	}
-
-	app.graphics.gl_context = sdl.GL_CreateContext(app.graphics.window)
-
-	gl.load_up_to(4, 3, sdl.gl_set_proc_address)
-
-}
-
-application_destroy :: proc() {}
-
-loop :: proc(app: ^Application, game: ^Game($T)) {
-	fps_accumulator: f32 = 0.0
-	frame_counter := 0
-	current := time.tick_now()
-	for {
-		//calculate our delta time
-		now := time.tick_now()
-		duration := time.tick_diff(current, now)
-		current = now
-		app.graphics.deltaT = f32(time.duration_seconds(duration))
-
-		//update fps - this approach is gremlin but is good enough for now
-		fps_accumulator += app.graphics.deltaT
-		frame_counter += 1
-		if fps_accumulator >= 1.0 {
-			app.graphics.fps = f32(frame_counter)
-			frame_counter = 0
-			fps_accumulator = 0
-		}
-
-		//update state of our just pressed keys to held.
-		input_state_update(&app.input)
-
-		//update mouse position
-		_ = sdl.GetMouseState(&app.input.mouse_pos[0], &app.input.mouse_pos[1])
-
-		//poll events
-		event: sdl.Event
-		for sdl.PollEvent(&event) {
-			#partial switch event.type {
-			case .KEY_DOWN:
-				{
-					if !event.key.repeat {
-						app.input.keys[Input_Code(event.key.scancode)] = .JUST_PRESSED
-					}
-				}
-			case .KEY_UP:
-				{
-					app.input.keys[Input_Code(event.key.scancode)] = .NONE
-				}
-			case .MOUSE_BUTTON_DOWN:
-				app.input.keys[Input_Code(-i32(event.button.button))] = .JUST_PRESSED
-			case .MOUSE_BUTTON_UP:
-				app.input.keys[Input_Code(-i32(event.button.button))] = .NONE
-			case .WINDOW_HIDDEN:
-				{
-					//TODO: post event to user code.
-				}
-			case .WINDOW_RESIZED:
-				{
-					//TODO: post event to user code.
-				}
-
-			case .QUIT:
-				os.exit(0)
-			//post to engine to shutdown.
-			}
-		}
-
-		//user code update, exit if error
-		if !game.update(app, app.graphics.deltaT, &game.game_context) do return
-
-		sdl.GL_SwapWindow(app.graphics.window)
-
-	}
-}
 
 Input_Status :: enum {
 	NONE,
@@ -120,7 +8,6 @@ Input_Status :: enum {
 	HELD,
 }
 
-//This is not optimal but oh well
 Input_State :: struct {
 	keys:      #sparse[Input_Code]Input_Status,
 	mouse_pos: [2]f32,

@@ -1,5 +1,7 @@
 package main
 
+import "dispatcher"
+
 import hm "core:container/handle_map"
 import list "core:container/intrusive/list"
 import "core:encoding/uuid"
@@ -130,7 +132,7 @@ Resource_Future :: struct {
 Rs_Request :: struct($T: typeid) {
 	target_id:        Rs_Id,
 	using callback:   ^Resource_Callback(T),
-	using dispatcher: ^Dispatcher,
+	using dispatcher: ^dispatcher.Dispatcher,
 }
 
 Resource_Callback :: struct($T: typeid) {

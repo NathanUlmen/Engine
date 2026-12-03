@@ -2,13 +2,11 @@ package main
 
 import "core:log"
 import "core:mem"
-import "core:time"
+import "app"
 _ :: mem
-import "core:os"
 
 
 main :: proc() {
-	args := os.args[1:]
 	//setup our logging.
 	context.logger = log.create_console_logger()
 	defer log.destroy_console_logger(context.logger)
@@ -40,24 +38,14 @@ main :: proc() {
 		}
 
 	}
-	log.info(args)
 
+	//-- init our application --
+	application: app.Application
+	game := new(app.Game(Game_Context))
+	game^ = {{}, nil, nil, update}
+	app.application_init(&application)
 
-	start := time.now()
-	_, ok := glb_read_from_disk(nil, "assets/BoomBox.glb", context.allocator)
-	if !ok {
-		panic("")
-	}
-	total_time := time.diff(start, time.now())
-	log.info("Time to parse", total_time)
-
-	//--- game loop --
-	app: Application
-	game := new(Game(Game_Context))
-	game^ = {{}, nil, nil, update, nil}
-	application_init(&app)
-
-	//run user code
-	loop(&app, game)
+	//-- game loop --
+	app.loop(&application, game)
 
 }
