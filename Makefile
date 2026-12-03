@@ -1,4 +1,4 @@
-VET_FLAGS := -vet -strict-style -vet-tabs -warnings-as-errors
+VET_FLAGS := -vet -strict-style -vet-tabs -warnings-as-errors -vet-using-stmt -vet-using-param
 TEST_THREAD_COUNT := 1
 
 check:
@@ -11,7 +11,7 @@ build:
 	odin build src/ -o:speed -out:prog $(VET_FLAGS)
 
 build-release:
-	odin build src/ -o:speed -out:release -disable-assert -vet -no-bounds-check -no-type-assert
+	odin build src/ -o:speed -out:release -disable-assert -vet -no-bounds-check -no-type-assert $(VET_FLAGS)
 
 clean:
 	rm prog; rm release

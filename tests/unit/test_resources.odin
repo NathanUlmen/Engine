@@ -27,7 +27,7 @@ destroy_callback_data :: proc(data: ^Callback_Data) {
 	free(data)
 }
 
-wait_completetion :: proc(future: ^src.Resource_Future) {
+await_completetion :: proc(future: ^src.Resource_Future) {
 	for future.status == .SCHEDULED || future.status == .IN_PROGRESS do continue
 }
 
@@ -562,10 +562,10 @@ test_loading_of_cyclic_dependencies :: proc(t: ^testing.T) {
 
 }
 
-//----Async Op tests---
+//----Async Operation tests---
 
 @(test)
-test_async_loading_non_loaded :: proc(t: ^testing.T) {
+test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 	context.random_generator = crypto.random_generator()
 	rs := init_rs_store_with_data()
 	cb_data := new(int)
@@ -599,8 +599,8 @@ test_async_loading_non_loaded :: proc(t: ^testing.T) {
 		}
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, id, &callback, {{}, runner}, future)
-		wait_completetion(future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, {{}, runner}}, future)
+		await_completetion(future)
 	}
 
 	testing.expectf(t, cb_data^ == len(rs.id_to_artifact), "Expected callback count to be %v, recieved %v", len(rs.id_to_artifact), cb_data^)
@@ -613,8 +613,8 @@ test_async_loading_non_loaded :: proc(t: ^testing.T) {
 
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, id, &callback, {{}, runner}, future)
-		wait_completetion(future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, {{}, runner}}, future)
+		await_completetion(future)
 		testing.expect(t, future.status == .LOADED)
 		testing.expect(t, ref_count(rs, id) == 2)
 	}
@@ -669,14 +669,19 @@ test_resource_load_async_of_already_loaded_resource :: proc(t: ^testing.T) {
 	}
 	future := src.Resource_Future{}
 
-	src.resource_load_async(rs, target, &callback, {
+	request: src.Rs_Request(string) = {
+		target,
+		&callback,
+		{
 			{},
 			proc(_: src.Dispatcher, task: thread.Task) {
 				task->procedure()
 			},
-		}, &future)
+		},
+	}
+	src.resource_load_async(rs, request, &future)
 
-	wait_completetion(&future)
+	await_completetion(&future)
 
 	testing.expect(t, data.count^ == 1)
 	testing.expect(t, ref_count(rs, target) == 2)
@@ -696,9 +701,11 @@ test_resource_load_async_fails_on_missing_artifact :: proc(t: ^testing.T) {
 
 	future := src.Resource_Future{}
 	cb: src.Resource_Callback(string) = {}
-	src.resource_load_async(rs, {}, &cb, {}, &future)
-	wait_completetion(&future)
+	src.resource_load_async(rs, src.Rs_Request(string){{}, &cb, {}}, &future)
+	await_completetion(&future)
 	testing.expect(t, future.status == .ERROR && future.error == .Missing_Artifact)
+	testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
+	validate_loaded_state(rs, t, loaded[:])
 }
 
 @(test)
@@ -716,9 +723,37 @@ test_resource_load_async_fails_on_missing_marshaller :: proc(t: ^testing.T) {
 	for id, _ in rs.id_to_artifact {
 		future := src.Resource_Future{}
 		cb: src.Resource_Callback(string) = {}
-		src.resource_load_async(rs, id, &cb, {}, &future)
-		wait_completetion(&future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &cb, {}}, &future)
+		await_completetion(&future)
 		testing.expect(t, future.status == .ERROR && future.error == .Missing_Marshaller)
+		testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
+		break
+	}
+
+	validate_loaded_state(rs, t, loaded[:])
+}
+
+@(test)
+test_resource_load_async_fails_on_bad_type :: proc(t: ^testing.T) {
+	context.random_generator = crypto.random_generator()
+	rs := init_rs_store_with_data()
+	loaded := make([dynamic]src.Rs_Id)
+	defer {
+		cleanup_rs_store(rs)
+		delete(loaded)
+	}
+
+
+	for id, _ in rs.id_to_artifact {
+		future := src.Resource_Future{}
+		callback := src.Resource_Callback(int){}
+		request := src.Rs_Request(int){id, &callback, {}}
+
+		src.resource_load_async(rs, request, &future)
+		await_completetion(&future)
+
+		testing.expect(t, future.status == .ERROR && future.error == .Type_Missmatch)
+		testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
 		break
 	}
 }
