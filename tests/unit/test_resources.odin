@@ -618,7 +618,7 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, .Normal, future})
 		await_resource_tasks(rs)
 		testing.expect(t, future.status == .Loaded)
-		testing.expect(t, ref_count(rs, id) == 2)
+		testing.expect_value(t, ref_count(rs, id), 2)
 	}
 
 	category, has := rs.categories[DEFAULT_CATEGORY]

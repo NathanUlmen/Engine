@@ -563,13 +563,6 @@ the callback is posted to the dispatcher immediately.
     - dispatcher: responsible for routing/scheduling the execution of the callback.
 */
 resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
-	/*
-    Possiblities/paths
-    1. check to see if loaded.
-    2. check to see if in progress or scheduled
-    3. create a task ourselves
-    */
-
 	//1. The resource is loaded
 	post_loaded :: proc(rs: ^Resource_Store, request: Rs_Request($T)) -> (do_return: bool) {
 		sync.rw_mutex_shared_lock(&rs.loaded_lock)
@@ -589,7 +582,7 @@ resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
 
 	if post_loaded(rs, request) do return
 
-    //---
+	//-----
 
 	//2. check in progress or scheduled
 	if req_record, has := rs.in_flight_requests[request.target_id]; has {
@@ -654,44 +647,18 @@ resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
 			return
 		}
 
+		sync.rw_mutex_lock(get_lock_seg(rs, handle))
+		slot := hm.get(&rs.handle_map, handle)
 		for request in requests_record.requests {
 			request.future^ = {.Loaded, .None}
-			//increase ref count.
+			slot.ref_count += 1
 			request.callback.handle = transmute(Rs_Handle(any))handle
 			post_callback(request)
 		}
+		//decrement once because resource_load automatically increments the counter for us on request completion.
+		slot.ref_count -= 1
+		sync.rw_mutex_unlock(get_lock_seg(rs, handle))
 	}
-
-	// load :: proc(task: thread.Task) {
-	// 	cb_context := cast(^Callback_Context)task.data
-	// 	defer free(cb_context)
-	//
-	// 	future := cb_context.request.future
-	//
-	// 	sync.rw_mutex_lock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
-	// 	cb_context.slot.status = .In_Progress
-	// 	sync.rw_mutex_unlock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
-	// 	future.status = .In_Progress
-	//
-	// 	error := load_into_slot(cb_context.rs, cb_context.slot.id, cb_context.slot, T)
-	// 	if error != .None {
-	// 		resource_remove(cb_context.rs, cb_context.slot)
-	// 		//TODO cleanup slot here
-	// 		//TODO handle callbacks here...
-	// 		future^ = {.Error, error}
-	// 		return
-	// 	}
-	//
-	// 	sync.rw_mutex_lock(&cb_context.rs.in_flight_lock)
-	// 	requests := cb_context.rs.in_flight_requests[cb_context.slot.id]
-	// 	for request in requests {
-	// 		post_callback(request)
-	// 		request.future^ = {.Loaded, .None}
-	// 	}
-	// 	delete(requests)
-	// 	delete_key(&cb_context.rs.in_flight_requests, cb_context.slot.id)
-	// 	sync.rw_mutex_unlock(&cb_context.rs.in_flight_lock)
-	// }
 
 	thread.pool_add_task(rs.pool, rs.sys_allocator, load, cb_context)
 	thread.pool_start(rs.pool)
@@ -701,7 +668,9 @@ resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
 add_in_flight :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
 	sync.rw_mutex_lock(&rs.in_flight_lock)
 	if request.target_id not_in rs.in_flight_requests {
-		rs.in_flight_requests[request.target_id] = {requests = make([dynamic]Rs_Request(any))}
+		rs.in_flight_requests[request.target_id] = {
+			requests = make([dynamic]Rs_Request(any)),
+		}
 	}
 	record_requests := &rs.in_flight_requests[request.target_id]
 	append(&record_requests.requests, transmute(Rs_Request(any))request)
