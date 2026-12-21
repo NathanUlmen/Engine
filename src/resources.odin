@@ -1,5 +1,6 @@
 package main
 
+import "base:intrinsics"
 import "dispatcher"
 
 import hm "core:container/handle_map"
@@ -30,7 +31,7 @@ Used to configure a resource category.
     - cache_budget_bytes: The number of bytes that can be used to cache resources in this category. Resrouces are moved to the cache when they have zero references to them. They are evicted using an LRU strategy.
     - category_id: Denotes the category. It's recommended to use an enum for this.
 */
-Category_Configuration :: struct {
+Rs_Category_Configuration :: struct {
 	category_budget_bytes: u64,
 	cache_budget_bytes:    u64,
 	category_id:           Rs_Category_Id,
@@ -38,18 +39,20 @@ Category_Configuration :: struct {
 
 
 Resource_Store :: struct {
-	marshallers:       map[string]Resource_Marshaller,
-	id_to_artifact:    map[Rs_Id]Resource_Artifact,
-	id_to_loaded:      map[Rs_Id]hm.Handle64,
-	categories:        map[Rs_Category_Id]Resource_Category,
-	sys_allocator:     mem.Allocator,
-	handle_map:        hm.Dynamic_Handle_Map(Resource_Slot, hm.Handle64),
-	pool:              ^thread.Pool,
-	marshaller_lock:   sync.RW_Mutex,
-	artficats_lock:    sync.RW_Mutex,
-	loaded_lock:       sync.RW_Mutex,
-	categories_lock:   sync.RW_Mutex,
-	hm_lock_fragments: [HM_SEGMENTS]sync.RW_Mutex,
+	marshallers:        map[string]Resource_Marshaller,
+	id_to_artifact:     map[Rs_Id]Resource_Artifact,
+	id_to_loaded:       map[Rs_Id]hm.Handle64,
+	categories:         map[Rs_Category_Id]Resource_Category,
+	in_flight_requests: map[Rs_Id]Requests_Record,
+	in_flight_lock:     sync.RW_Mutex,
+	sys_allocator:      mem.Allocator,
+	handle_map:         hm.Dynamic_Handle_Map(Resource_Slot, hm.Handle64),
+	pool:               ^thread.Pool,
+	marshaller_lock:    sync.RW_Mutex,
+	artficats_lock:     sync.RW_Mutex,
+	loaded_lock:        sync.RW_Mutex,
+	categories_lock:    sync.RW_Mutex,
+	hm_lock_fragments:  [HM_SEGMENTS]sync.RW_Mutex,
 }
 
 Resource_Error :: enum u8 {
@@ -77,6 +80,14 @@ Rs_Id :: uuid.Identifier
 
 Rs_Handle :: struct($T: typeid) {
 	using handle: hm.Handle64,
+}
+
+//TODO: implement this
+Rs_Priority :: enum {
+	Low,
+	Normal,
+	High,
+	Critical,
 }
 
 Resource :: struct {
@@ -107,17 +118,23 @@ Describes the status of a resource.
     - ERROR: Resource encountered an error while loading. Callback is dispatched but must handle/react to the error.
 */
 Load_Status :: enum u8 {
-	NOT_LOADED,
-	SCHEDULED,
-	IN_PROGRESS,
-	LOADED,
-	CANCELED,
-	ERROR,
+	Not_Loaded,
+	Scheduled,
+	In_Progress,
+	Loaded,
+	Canceled,
+	Error,
 }
 
 Batch_Request :: struct {
 	type: typeid,
 	id:   Rs_Id,
+}
+
+
+Requests_Record :: struct {
+	requests: [dynamic]Rs_Request(any),
+	lock:     sync.Mutex,
 }
 
 /*
@@ -130,9 +147,10 @@ Resource_Future :: struct {
 }
 
 Rs_Request :: struct($T: typeid) {
-	target_id:        Rs_Id,
-	using callback:   ^Resource_Callback(T),
-	using dispatcher: ^dispatcher.Dispatcher,
+	target_id:      Rs_Id,
+	using callback: ^Resource_Callback(T),
+	priority:       Rs_Priority,
+	future:         ^Resource_Future,
 }
 
 Resource_Callback :: struct($T: typeid) {
@@ -140,6 +158,7 @@ Resource_Callback :: struct($T: typeid) {
 	user_index: int,
 	handle:     Rs_Handle(T),
 	allocator:  mem.Allocator,
+	dispatcher: ^dispatcher.Dispatcher,
 	cb:         proc(user_data: ^Resource_Callback(T)),
 }
 
@@ -195,7 +214,7 @@ Inputs:
     - allocator: The allocator that the Resource_Store will use for all allocations.
     - thread_count: The number of threads available to use for asynchronous loading.
 */
-resource_store_init :: proc(rs: ^Resource_Store, allocator: mem.Allocator, categories: []Category_Configuration = nil, thread_count: int = 1) -> (ok: bool) {
+resource_store_init :: proc(rs: ^Resource_Store, allocator: mem.Allocator, categories: []Rs_Category_Configuration = nil, thread_count: int = 1) -> (ok: bool) {
 	//TODO: should you be able to create a store without any categories?
 	//TODO: better error
 	if categories == nil || thread_count < 1 {
@@ -336,6 +355,15 @@ resource_store_import_file :: proc(rs: ^Resource_Store, target_file: string) -> 
 	return .None
 }
 
+resource_store_import_artifacts :: proc(rs: ^Resource_Store, artifacts: []Resource_Artifact) -> (ok: bool) {
+	sync.rw_mutex_lock(&rs.artficats_lock)
+	for artifact in artifacts {
+		rs.id_to_artifact[artifact.stable_id] = artifact
+	}
+	sync.rw_mutex_unlock(&rs.artficats_lock)
+	return true
+}
+
 /*
 Acquires a handle to an already loaded resource. If the resource state is not LOADED it will return an error. This operations is 
 relatively expensive compared to handle_duplicate.
@@ -351,11 +379,10 @@ handle_acquire :: proc(rs: ^Resource_Store, id: Rs_Id, $T: typeid) -> (Rs_Handle
 	handle := rs.id_to_loaded[id]
 	sync.rw_mutex_shared_unlock(&rs.loaded_lock)
 
-
 	sync.rw_mutex_lock(get_lock_seg(rs, handle))
 	target_slot, contained := hm.get(&rs.handle_map, handle)
 
-	if contained && target_slot.status == .LOADED {
+	if contained && target_slot.status == .Loaded {
 		if target_slot.type != T {
 			sync.rw_mutex_unlock(get_lock_seg(rs, handle))
 			return {}, .Type_Missmatch
@@ -453,8 +480,8 @@ handle_release :: proc(rs: ^Resource_Store, handle: ^Rs_Handle($T)) -> Resource_
 			sync.rw_mutex_unlock(&rs.categories_lock)
 			return .Missing_Rs_Category
 		}
-		category.current_size_bytes -= slot.resource.data_size_bytes
 		sync.rw_mutex_unlock(&rs.categories_lock)
+		category.current_size_bytes -= slot.resource.data_size_bytes
 		cache_add_entry(rs, &category.cache, slot)
 	} else {
 		sync.rw_mutex_unlock(get_lock_seg(rs, copy_handle))
@@ -500,9 +527,10 @@ loaded you will recieve a hanlde to it
 */
 resource_load :: proc(rs: ^Resource_Store, id: Rs_Id, $T: typeid) -> (Rs_Handle(T), Resource_Error) {
 	handle, error := handle_acquire(rs, id, T)
+	//TODO: Handle scenario where the resource is in progress or scheduled.
 	#partial switch error {
 	case .Not_Loaded:
-		slot_handle, slot_error := add_new_slot(rs, id, {}, T, .IN_PROGRESS)
+		slot_handle, _, slot_error := add_new_slot(rs, id, {}, T, .In_Progress)
 		if slot_error != .None {
 			return Rs_Handle(T){}, slot_error
 		}
@@ -534,70 +562,150 @@ the callback is posted to the dispatcher immediately.
     - callback: the procedure to execute once the resource has been acquired.
     - dispatcher: responsible for routing/scheduling the execution of the callback.
 */
-resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T), future: ^Resource_Future) {
-	sync.rw_mutex_shared_lock(&rs.loaded_lock)
-	handle := rs.id_to_loaded[request.target_id]
-	sync.rw_mutex_shared_unlock(&rs.loaded_lock)
+resource_load_async :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
+	/*
+    Possiblities/paths
+    1. check to see if loaded.
+    2. check to see if in progress or scheduled
+    3. create a task ourselves
+    */
 
-	sync.rw_mutex_lock(get_lock_seg(rs, handle))
-	slot, contained := hm.get(&rs.handle_map, handle)
+	//1. The resource is loaded
+	post_loaded :: proc(rs: ^Resource_Store, request: Rs_Request($T)) -> (do_return: bool) {
+		sync.rw_mutex_shared_lock(&rs.loaded_lock)
+		handle, has := rs.id_to_loaded[request.target_id]
+		sync.rw_mutex_shared_unlock(&rs.loaded_lock)
+		if has {
+			sync.rw_mutex_lock(get_lock_seg(rs, handle))
+			slot := hm.get(&rs.handle_map, handle)
+			slot.ref_count += 1
+			sync.rw_mutex_unlock(get_lock_seg(rs, handle))
+			request.handle = {handle}
+			request.future^ = {.Loaded, .None}
+			post_callback(request)
+		}
+		return has
+	}
 
-	if contained {
-		slot.ref_count += 1
-		request.callback.handle = {slot.handle}
-		sync.rw_mutex_unlock(get_lock_seg(rs, handle))
-		post_callback(request)
-		future^ = {.LOADED, .None}
+	if post_loaded(rs, request) do return
+
+    //---
+
+	//2. check in progress or scheduled
+	if req_record, has := rs.in_flight_requests[request.target_id]; has {
+		sync.lock(&req_record.lock)
+		defer sync.unlock(&req_record.lock)
+		if req_record.requests != nil {
+			transformed := transmute(Rs_Request(any))request
+			append(&req_record.requests, transformed)
+		} else {
+			//requests were processed and now resource should actually be loaded.
+			do_return := post_loaded(rs, request)
+			fmt.assertf(do_return, "State shoudl not be this way in load_async!!")
+		}
 		return
 	}
-	sync.rw_mutex_unlock(get_lock_seg(rs, handle))
 
-	//TODO: Handle case where .IN_PROGRESS
-
-	new_slot_handle, err := add_new_slot(rs, request.target_id, {}, T, .SCHEDULED)
-	//TODO: handlde error better.
-	assert(err == .None)
-	future^ = {.SCHEDULED, .None}
-
-	sync.rw_mutex_shared_lock(get_lock_seg(rs, handle))
-	reserved_slot := hm.get(&rs.handle_map, new_slot_handle)
-	sync.rw_mutex_shared_unlock(get_lock_seg(rs, handle))
+	//3. first request for the resource, need to create the task ourselves
+	add_in_flight(rs, request)
+	request.future^ = {.Scheduled, .None}
 
 	Callback_Context :: struct {
 		rs:      ^Resource_Store, //for us
-		slot:    ^Resource_Slot, //for us
 		request: Rs_Request(T),
-		future:  ^Resource_Future,
 	}
 
 	cb_context := new(Callback_Context)
-	request.callback.handle.handle = new_slot_handle.handle
-	cb_context^ = {rs, reserved_slot, request, future}
+	cb_context^ = {rs, request}
 
 	load :: proc(task: thread.Task) {
-		cb_context := cast(^Callback_Context)task.data
-		defer free(cb_context)
+		load_context := cast(^Callback_Context)task.data
+		request := load_context.request
+		rs := load_context.rs
+		future := load_context.request.future
+		sync.rw_mutex_lock(&rs.in_flight_lock)
+		requests_record, has := load_context.rs.in_flight_requests[request.target_id]
+		sync.rw_mutex_unlock(&rs.in_flight_lock)
+		fmt.assertf(has, "no in flight for async resource with id %v", request.target_id)
 
-		future := cb_context.future
+		sync.lock(&requests_record.lock)
+		for request in requests_record.requests {
+			request.future.status = .In_Progress
+		}
+		sync.unlock(&requests_record.lock)
+		handle, rs_load_err := resource_load(rs, request.target_id, T)
 
-		sync.rw_mutex_lock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
-		cb_context.slot.status = .IN_PROGRESS
-		sync.rw_mutex_unlock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
-		future.status = .IN_PROGRESS
+		sync.lock(&requests_record.lock)
 
-		error := load_into_slot(cb_context.rs, cb_context.request.target_id, cb_context.slot, T)
-		if error != .None {
-			resource_remove(cb_context.rs, cb_context.slot)
-			//cleanup slot here
-			future^ = {.ERROR, error}
+		defer {
+			sync.rw_mutex_lock(&rs.in_flight_lock)
+			delete_key(&rs.in_flight_requests, request.target_id)
+			delete(requests_record.requests)
+			sync.rw_mutex_unlock(&rs.in_flight_lock)
+			sync.unlock(&requests_record.lock)
+			free(load_context)
+		}
+
+		//there was an error with loading so we cancel all future requests to the same resource.
+		if rs_load_err != .None {
+			for request in requests_record.requests {
+				request.future^ = {.Error, rs_load_err}
+			}
 			return
 		}
-		future^ = {.LOADED, .None}
-		post_callback(cb_context.request)
+
+		for request in requests_record.requests {
+			request.future^ = {.Loaded, .None}
+			//increase ref count.
+			request.callback.handle = transmute(Rs_Handle(any))handle
+			post_callback(request)
+		}
 	}
+
+	// load :: proc(task: thread.Task) {
+	// 	cb_context := cast(^Callback_Context)task.data
+	// 	defer free(cb_context)
+	//
+	// 	future := cb_context.request.future
+	//
+	// 	sync.rw_mutex_lock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
+	// 	cb_context.slot.status = .In_Progress
+	// 	sync.rw_mutex_unlock(get_lock_seg(cb_context.rs, cb_context.slot.handle))
+	// 	future.status = .In_Progress
+	//
+	// 	error := load_into_slot(cb_context.rs, cb_context.slot.id, cb_context.slot, T)
+	// 	if error != .None {
+	// 		resource_remove(cb_context.rs, cb_context.slot)
+	// 		//TODO cleanup slot here
+	// 		//TODO handle callbacks here...
+	// 		future^ = {.Error, error}
+	// 		return
+	// 	}
+	//
+	// 	sync.rw_mutex_lock(&cb_context.rs.in_flight_lock)
+	// 	requests := cb_context.rs.in_flight_requests[cb_context.slot.id]
+	// 	for request in requests {
+	// 		post_callback(request)
+	// 		request.future^ = {.Loaded, .None}
+	// 	}
+	// 	delete(requests)
+	// 	delete_key(&cb_context.rs.in_flight_requests, cb_context.slot.id)
+	// 	sync.rw_mutex_unlock(&cb_context.rs.in_flight_lock)
+	// }
 
 	thread.pool_add_task(rs.pool, rs.sys_allocator, load, cb_context)
 	thread.pool_start(rs.pool)
+}
+
+@(private)
+add_in_flight :: proc(rs: ^Resource_Store, request: Rs_Request($T)) {
+	sync.rw_mutex_lock(&rs.in_flight_lock)
+	if request.target_id not_in rs.in_flight_requests {
+		rs.in_flight_requests[request.target_id] = {requests = make([dynamic]Rs_Request(any))}
+	}
+	record_requests := &rs.in_flight_requests[request.target_id]
+	append(&record_requests.requests, transmute(Rs_Request(any))request)
+	sync.rw_mutex_unlock(&rs.in_flight_lock)
 }
 
 @(private)
@@ -650,7 +758,7 @@ load_into_slot :: proc(rs: ^Resource_Store, id: Rs_Id, slot: ^Resource_Slot, $T:
 	//write in our resource
 	sync.rw_mutex_lock(get_lock_seg(rs, slot.handle))
 	slot.resource = resource
-	slot.status = .LOADED
+	slot.status = .Loaded
 	sync.rw_mutex_unlock(get_lock_seg(rs, slot.handle))
 	return .None
 }
@@ -679,7 +787,9 @@ resources_batch_load_async :: proc(rs: ^Resource_Store, requests: []Rs_Request(a
 	idx := 0
 
 	for request in requests {
-		resource_load_async(rs, request, &futures[idx])
+		request := request
+		request.future = &futures[idx]
+		resource_load_async(rs, request)
 		idx += 1
 	}
 
@@ -698,10 +808,10 @@ post_callback :: proc(request: Rs_Request($T)) {
 		return thread.Task{procedure = converted_proc, data = callback, user_index = callback.user_index, allocator = callback.allocator}
 	}
 
+
 	task: thread.Task = to_task(request.callback)
 	request.dispatcher.post(request.dispatcher, task)
 }
-
 
 /*
 Creates a new entry in the Resource_Store and stores the 'to_register' resource inside of the store. This procedure assumes that the 
@@ -720,7 +830,7 @@ resource_register :: proc(rs: ^Resource_Store, to_register: Resource, $T: typeid
 	if to_register.type != T {
 		return {}, .Type_Missmatch
 	}
-	slot_handle, err := add_new_slot(rs, id, to_register, T)
+	slot_handle, _, err := add_new_slot(rs, id, to_register, T)
 	if err != .None {
 		return {}, err
 	}
@@ -740,13 +850,13 @@ resource_load_status :: proc(rs: ^Resource_Store, id: Rs_Id) -> Load_Status {
 		sync.rw_mutex_shared_unlock(get_lock_seg(rs, handle))
 		return status
 	} else {
-		return .NOT_LOADED
+		return .Not_Loaded
 	}
 }
 
 
 @(private)
-add_new_slot :: proc(rs: ^Resource_Store, id: Rs_Id, resource: Resource, $T: typeid, status: Load_Status = .LOADED) -> (Rs_Handle(T), Resource_Error) {
+add_new_slot :: proc(rs: ^Resource_Store, id: Rs_Id, resource: Resource, $T: typeid, status: Load_Status = .Loaded) -> (h: Rs_Handle(T), created: bool, e: Resource_Error) {
 	slot: Resource_Slot = {
 		resource  = resource,
 		ref_count = 1,
@@ -762,6 +872,19 @@ add_new_slot :: proc(rs: ^Resource_Store, id: Rs_Id, resource: Resource, $T: typ
 		sync.rw_mutex_lock(&lock)
 	}
 
+	defer {
+		for &lock in rs.hm_lock_fragments {
+			sync.rw_mutex_unlock(&lock)
+		}
+	}
+
+	sync.rw_mutex_lock(&rs.loaded_lock)
+	defer sync.rw_mutex_unlock(&rs.loaded_lock)
+
+	if existing, has := rs.id_to_loaded[id]; has {
+		return Rs_Handle(T){existing}, false, .None
+	}
+
 	handle, alloc_err := hm.add(&rs.handle_map, slot)
 	assert(alloc_err == nil)
 
@@ -769,20 +892,15 @@ add_new_slot :: proc(rs: ^Resource_Store, id: Rs_Id, resource: Resource, $T: typ
 	added_slot, _ := hm.get(&rs.handle_map, handle)
 	added_slot.handle = handle
 
-	sync.rw_mutex_lock(&rs.loaded_lock)
 	rs.id_to_loaded[id] = handle
-	sync.rw_mutex_unlock(&rs.loaded_lock)
 
 
-	for &lock in rs.hm_lock_fragments {
-		sync.rw_mutex_unlock(&lock)
-	}
-	return Rs_Handle(T){handle}, .None
+	return Rs_Handle(T){handle}, true, .None
 }
 
 
 @(private)
-init_categories :: proc(rs: ^Resource_Store, config: Category_Configuration) {
+init_categories :: proc(rs: ^Resource_Store, config: Rs_Category_Configuration) {
 	category: Resource_Category = {
 		category_id          = config.category_id,
 		budget_bytes         = config.category_budget_bytes,
@@ -886,6 +1004,14 @@ category_resize :: proc(rs: ^Resource_Store, target_category: Rs_Category_Id, ne
 	category.budget_bytes = new_size_bytes
 	assert(category.current_size_bytes <= category.budget_bytes, "Budget size exceeded after resize.")
 }
+
+/*
+
+*/
+resource_exists :: proc(rs: ^Resource_Store, id: Rs_Id) -> (has: bool, err: Resource_Error) {
+	return true, .None
+}
+
 
 //-------CACHE IMPLEMENTATION-------------
 

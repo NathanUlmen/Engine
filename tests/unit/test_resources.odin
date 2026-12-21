@@ -28,13 +28,19 @@ destroy_callback_data :: proc(data: ^Callback_Data) {
 	free(data)
 }
 
-await_completetion :: proc(future: ^src.Resource_Future) {
-	for future.status == .SCHEDULED || future.status == .IN_PROGRESS do continue
+await_resource_tasks :: proc(rs: ^src.Resource_Store) {
+	for thread.pool_num_outstanding(rs.pool) > 0 {
+		thread.yield()
+	}
+}
+
+run_callback_immediately :: proc(_: ^dispatcher.Dispatcher, task: thread.Task) {
+	task->procedure()
 }
 
 create_test_rs_store :: proc() -> ^src.Resource_Store {
 	rs := new(src.Resource_Store)
-	categories := []src.Category_Configuration{{100 * mem.Megabyte, 20 * mem.Megabyte, DEFAULT_CATEGORY}}
+	categories := []src.Rs_Category_Configuration{{100 * mem.Megabyte, 20 * mem.Megabyte, DEFAULT_CATEGORY}}
 	src.resource_store_init(rs, context.allocator, categories)
 	return rs
 }
@@ -70,7 +76,7 @@ validate_loaded_state :: proc(rs: ^src.Resource_Store, t: ^testing.T, loaded: []
 	for id in loaded {
 		//assert that the resource is loaded.
 		status := src.resource_load_status(rs, id)
-		testing.expectf(t, status == .LOADED, "Expected resource status to be %v, got %v", src.Load_Status.LOADED, status)
+		testing.expectf(t, status == .Loaded, "Expected resource status to be %v, got %v", src.Load_Status.Loaded, status)
 
 		handle, has := rs.id_to_loaded[id]
 		testing.expectf(t, has, "Supplied resource id %v was is not loaded.", id)
@@ -169,7 +175,7 @@ test_acquire_handle_non_loaded :: proc(t: ^testing.T) {
 
 		//assert the resource is in the cache
 		status := src.resource_load_status(rs, id)
-		testing.expect(t, status == .LOADED)
+		testing.expect(t, status == .Loaded)
 	}
 	validate_loaded_state(rs, t, loaded_ids)
 
@@ -210,10 +216,10 @@ test_acquire_loaded_resource :: proc(t: ^testing.T) {
 		testing.expect(t, err == .Not_Loaded)
 
 		status := src.resource_load_status(rs, id)
-		testing.expect(t, status == .NOT_LOADED)
+		testing.expect(t, status == .Not_Loaded)
 
 		loaded, _ := src.resource_load(rs, id, string)
-		testing.expect(t, src.resource_load_status(rs, id) == .LOADED)
+		testing.expect(t, src.resource_load_status(rs, id) == .Loaded)
 
 		other, _ := src.handle_acquire(rs, id, string)
 		testing.expect(t, ref_count(rs, id) == 2)
@@ -579,12 +585,8 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 		sync.atomic_add(callback_data.count, 1)
 	}
 
-	/*
-    for testing purposes we just run it immediately. In real usage you would probably
-    defer it to run somewhere else later on in the program.
-    */
-	runner :: proc(_: ^dispatcher.Dispatcher, cb: thread.Task) {
-		cb->procedure()
+	callback_dispatcher := dispatcher.Dispatcher {
+		post = run_callback_immediately,
 	}
 
 	callback_data := new(Callback_Data)
@@ -592,28 +594,30 @@ test_resource_load_async_on_non_loaded :: proc(t: ^testing.T) {
 	callback_data^ = {cb_data, {}, t}
 	for id, _ in rs.id_to_artifact {
 		callback := src.Resource_Callback(string) {
-			user_data = callback_data,
-			cb        = validation_callback,
+			user_data  = callback_data,
+			dispatcher = &callback_dispatcher,
+			cb         = validation_callback,
 		}
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, &{{}, {}, runner, nil}}, future)
-		await_completetion(future)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, .Normal, future})
+		await_resource_tasks(rs)
 	}
 
 	testing.expectf(t, cb_data^ == len(rs.id_to_artifact), "Expected callback count to be %v, recieved %v", len(rs.id_to_artifact), cb_data^)
 
 	for id, _ in rs.id_to_artifact {
 		callback := src.Resource_Callback(string) {
-			user_data = callback_data,
-			cb        = validation_callback,
+			user_data  = callback_data,
+			dispatcher = &callback_dispatcher,
+			cb         = validation_callback,
 		}
 
 		future := new(src.Resource_Future)
 		defer free(future)
-		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, &{{}, {}, runner, nil}}, future)
-		await_completetion(future)
-		testing.expect(t, future.status == .LOADED)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &callback, .Normal, future})
+		await_resource_tasks(rs)
+		testing.expect(t, future.status == .Loaded)
 		testing.expect(t, ref_count(rs, id) == 2)
 	}
 
@@ -654,34 +658,24 @@ test_resource_load_async_of_already_loaded_resource :: proc(t: ^testing.T) {
 	data := new(Callback_Data)
 	data^ = {new(int), handle, t}
 	defer destroy_callback_data(data)
-	callback: src.Resource_Callback(string) = {
-		data,
-		0,
-		{},
-		context.allocator,
-		proc(callback: ^src.Resource_Callback(string)) {
+	callback_dispatcher := dispatcher.Dispatcher {
+		post = run_callback_immediately,
+	}
+	callback := src.Resource_Callback(string) {
+		user_data = data,
+		allocator = context.allocator,
+		dispatcher = &callback_dispatcher,
+		cb = proc(callback: ^src.Resource_Callback(string)) {
 			data := cast(^Callback_Data)callback.user_data
 			testing.expect(data.t, callback.handle == data.handle)
 			data.count^ += 1
 		},
 	}
 	future := src.Resource_Future{}
+	request := src.Rs_Request(string){target, &callback, .Normal, &future}
+	src.resource_load_async(rs, request)
 
-	request: src.Rs_Request(string) = {
-		target,
-		&callback,
-		&{
-			{},
-			{},
-			proc(_: ^dispatcher.Dispatcher, task: thread.Task) {
-				task->procedure()
-			},
-			nil,
-		},
-	}
-	src.resource_load_async(rs, request, &future)
-
-	await_completetion(&future)
+	await_resource_tasks(rs)
 
 	testing.expect(t, data.count^ == 1)
 	testing.expect(t, ref_count(rs, target) == 2)
@@ -701,9 +695,9 @@ test_resource_load_async_fails_on_missing_artifact :: proc(t: ^testing.T) {
 
 	future := src.Resource_Future{}
 	cb: src.Resource_Callback(string) = {}
-	src.resource_load_async(rs, src.Rs_Request(string){{}, &cb, {}}, &future)
-	await_completetion(&future)
-	testing.expect(t, future.status == .ERROR && future.error == .Missing_Artifact)
+	src.resource_load_async(rs, src.Rs_Request(string){{}, &cb, .Normal, &future})
+	await_resource_tasks(rs)
+	testing.expect(t, future.status == .Error && future.error == .Missing_Artifact)
 	testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
 	validate_loaded_state(rs, t, loaded[:])
 }
@@ -723,9 +717,9 @@ test_resource_load_async_fails_on_missing_marshaller :: proc(t: ^testing.T) {
 	for id, _ in rs.id_to_artifact {
 		future := src.Resource_Future{}
 		cb: src.Resource_Callback(string) = {}
-		src.resource_load_async(rs, src.Rs_Request(string){id, &cb, {}}, &future)
-		await_completetion(&future)
-		testing.expect(t, future.status == .ERROR && future.error == .Missing_Marshaller)
+		src.resource_load_async(rs, src.Rs_Request(string){id, &cb, .Normal, &future})
+		await_resource_tasks(rs)
+		testing.expect(t, future.status == .Error && future.error == .Missing_Marshaller)
 		testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
 		break
 	}
@@ -746,12 +740,12 @@ test_resource_load_async_fails_on_bad_type :: proc(t: ^testing.T) {
 	for id, _ in rs.id_to_artifact {
 		future := src.Resource_Future{}
 		callback := src.Resource_Callback(int){}
-		request := src.Rs_Request(int){id, &callback, {}}
+		request := src.Rs_Request(int){id, &callback, .Normal, &future}
 
-		src.resource_load_async(rs, request, &future)
-		await_completetion(&future)
+		src.resource_load_async(rs, request)
+		await_resource_tasks(rs)
 
-		testing.expect(t, future.status == .ERROR && future.error == .Type_Missmatch)
+		testing.expect(t, future.status == .Error && future.error == .Type_Missmatch)
 		testing.expectf(t, hm.len(rs.handle_map) == 0, "Expected %v got %v", 0, hm.len(rs.handle_map))
 		break
 	}
